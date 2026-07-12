@@ -2,7 +2,8 @@
 
 **Date:** 2026-07-12
 **Assignment:** Firstsource take-home — AI-powered incoming request processing prototype (3-day build)
-**Track:** Pro-code (Python) with the Gemini API
+**Track:** Pro-code (Python) — LangChain + LangGraph, small local model via Ollama
+**Model:** Qwen2.5 3B Instruct (primary) · Llama 3.2 3B (documented alternative)
 **Domain:** Financial services
 
 ---
@@ -84,36 +85,65 @@ if **any** of:
 Effect: `human_review = true`, auto-resolution paused, supervisor notified, everything still
 logged. This is what makes the classifier trustworthy to an ops team.
 
-## 5. Architecture (Approach A — "LLM judges, code orchestrates")
+## 5. Architecture (Approach A — "small LM judges, LangGraph orchestrates")
 
-The Gemini call does judgment only; Python does orchestration. This maximizes reliability
-(30%) and makes branching explicit and testable (40%), while still showing genuine AI
-reasoning (surfaced via a `reasoning` field).
+A local small model (via Ollama) does judgment only — one classification node. **LangGraph**
+is the orchestration engine: a `StateGraph` whose **conditional edges are the branching
+logic**. The remediation branches are graph nodes, not hand-rolled `if/elif`. This makes the
+branching explicit and testable (40%), keeps execution deterministic outside the one LLM node
+(30%), and gives slide 2 a real state-graph diagram.
+
+**Small-model reliability guard (protects the 30%):** 3B models fumble structured output more
+than frontier models. Mitigations: LangChain `ChatOllama` with `temperature=0` and
+`format="json"`; `.with_structured_output(Classification)` (Pydantic) so LangChain enforces
+the schema; a **retry wrapper** (up to 2 retries) that falls back to a `PydanticOutputParser`
+with format instructions injected into the prompt; and 2–3 few-shot examples in the system
+prompt. If all retries fail to parse, the request is forced to `human_review` (fail-safe, not
+fail-loud) — an uncertain classification becomes an escalation, never a crash.
 
 Modules (each independently testable):
 
-- **`classifier.py`** — one Gemini call → structured JSON
-  `{type, urgency, confidence, sub_topic, extracted_fields, reasoning}`. Uses Gemini JSON
-  mode / response schema so output is always parseable.
+- **`models.py`** — Pydantic model `Classification` (doubles as the LLM output schema) +
+  dataclasses `OverrideDecision`, `ActionSummary`, `ProcessResult`, and the `RequestType` /
+  `Urgency` enums.
+- **`classifier.py`** — `ChatOllama` + `.with_structured_output(Classification)` + retry
+  wrapper. The LLM client is dependency-injected so tests run without Ollama.
 - **`override.py`** — pure Python override logic (§4). No LLM. Fully unit-testable.
-- **`branches.py`** — one handler per type + a `type → handler` dispatcher; each returns a
-  structured action summary.
-- **`responder.py`** — second Gemini call drafting the branch-appropriate customer response;
-  grounded by `knowledge_base.py` for enquiries.
+- **`branches.py`** — one handler per type, each returning a structured `ActionSummary`. These
+  are the LangGraph branch-node functions.
+- **`responder.py`** — a second `ChatOllama` call drafting the branch-appropriate customer
+  response; grounded by `knowledge_base.py` for enquiries. Client injected for tests.
 - **`knowledge_base.py`** — small hard-coded dict of KB snippets (kept tiny; no RAG).
 - **`store.py`** — SQLite audit trail: timestamp, input, classification, confidence,
   reasoning, actions taken, `human_review`, status.
-- **`pipeline.py`** — single orchestration entry point:
-  `classify → override check → branch dispatch → generate response → log`. Both the form and
-  batch upload call this identical function.
+- **`graph.py`** — builds the LangGraph `StateGraph` and exposes a single
+  `process_request(text, threshold)` entry point. Both the form and batch upload invoke the
+  identical compiled graph.
 - **`app.py`** — Streamlit UI.
 
-## 6. Data Flow
+## 6. Data Flow (LangGraph state graph)
+
+Nodes and conditional edges. The `route_by_type` conditional edge (after the override check
+clears) is the branching logic being graded.
 
 ```
-request → classifier → override check ──(review)──→ human-review queue + supervisor alert + log
-                                    └──(clear)───→ branch dispatch → responder → log → display
+        ┌────────────┐     ┌──────────────┐   review?  ┌───────────────┐
+ text → │  classify  │ ──▶ │ override_chk │ ──── yes ─▶ │ human_review  │ ─┐
+        └────────────┘     └──────────────┘            └───────────────┘  │
+                                  │ no                                     │
+                                  ▼  (conditional edge: route_by_type)     │
+              ┌──────────┬────────┼────────┬──────────┐                    │
+              ▼          ▼        ▼         ▼          ▼                    │
+           fraud     dispute   enquiry   service   (fallback)              │
+              └──────────┴────────┼────────┴──────────┘                    │
+                                  ▼                                        │
+                              respond  ◀───────────────────────────────────┘
+                                  ▼
+                             log → END → display
 ```
+
+State object carried through the graph: `{request_text, classification, override, actions,
+draft_response}`.
 
 ## 7. UI (Streamlit, 3 tabs)
 
@@ -163,8 +193,9 @@ The prototype is only ⅓ of the submission. The implementation plan must reserv
    per-type remediation, tools, one end-to-end example per branch) + sample inputs +
    output screenshots/logs + optional GitHub repo / workflow export.
 
-Rough time budget over 3 days: ~1.5 days build + tests, ~1 day deck + README + sample
-outputs, ~0.5 day demo recording + polish/buffer.
+Rough time budget over 3 days: ~1.5 days build + tests (includes Ollama setup + small-model
+prompt tuning for reliable structured output), ~1 day deck + README + sample outputs,
+~0.5 day demo recording + polish/buffer.
 
 ## 12. Rubric Alignment
 
@@ -177,5 +208,11 @@ outputs, ~0.5 day demo recording + polish/buffer.
 
 ## 13. Tools
 
-Python · Gemini API (classification + generation) · Streamlit (UI) · SQLite (audit trail) ·
-`pytest` (tests). Gemini's free tier covers the API cost.
+Python · **LangGraph** (orchestration / branching state graph) · **LangChain** +
+`langchain-ollama` (`ChatOllama`) · **Ollama** running **Qwen2.5 3B Instruct** (classification
++ generation; Llama 3.2 3B as a documented swap) · Pydantic (schema + parsing) · Streamlit
+(UI) · SQLite (audit trail) · `pytest` (tests).
+
+**Setup dependency:** the demo machine needs Ollama installed and the model pulled
+(`ollama pull qwen2.5:3b-instruct`). Fully local — no API keys, no per-call cost, runs offline.
+The README's setup steps must cover this so a reviewer can reproduce it.

@@ -262,12 +262,12 @@
   <div class="mast-inner">
     <p class="eyebrow">Design Spec · Firstsource Take-Home</p>
     <h1 class="title">Incoming Request Processing Workflow</h1>
-    <p class="lede">An AI prototype that receives a financial-services request, classifies it by type and urgency, and runs a distinct multi-step remediation branch — with a trust layer that hands uncertain cases to a human.</p>
+    <p class="lede">An AI prototype that receives a financial-services request, classifies it with a small local model, and runs a distinct multi-step remediation branch as a LangGraph state machine — with a trust layer that hands uncertain cases to a human.</p>
     <div class="chips">
-      <span class="chip"><b>Track</b> · Pro-code Python + Gemini</span>
+      <span class="chip"><b>Stack</b> · LangChain + LangGraph</span>
+      <span class="chip"><b>Model</b> · Qwen2.5 3B via Ollama</span>
       <span class="chip"><b>Domain</b> · Financial services</span>
-      <span class="chip"><b>Build</b> · 3 days</span>
-      <span class="chip"><b>Date</b> · 2026-07-12</span>
+      <span class="chip"><b>Build</b> · 3 days · 2026-07-12</span>
     </div>
   </div>
 </header>
@@ -375,23 +375,45 @@
 
   <section id="architecture">
     <div class="sec-head"><span class="sec-num">05</span><h2>Architecture</h2></div>
-    <p class="narrow"><strong>“LLM judges, code orchestrates.”</strong> The Gemini call does judgment only; Python does orchestration — maximizing reliability (30%) while keeping branching explicit and testable (40%). Each module is independently testable.</p>
+    <p class="narrow"><strong>“Small LM judges, LangGraph orchestrates.”</strong> A local small model (via Ollama) does judgment only — one classification node. <strong>LangGraph</strong> is the engine: a <code>StateGraph</code> whose <strong>conditional edges are the branching logic</strong>. Branches are graph nodes, not hand-rolled <code>if/elif</code> — keeping branching explicit and testable (40%) and execution deterministic outside the one LLM node (30%).</p>
+    <div class="callout" style="border-left-color:var(--u-high);margin:0 0 20px;">
+      <p style="margin:0 0 8px;"><strong>Small-model reliability guard</strong> (protects the 30%). 3B models fumble structured output, so:</p>
+      <ul class="trip" style="margin:0;">
+        <li><code>ChatOllama</code> at <code>temperature=0</code> + <code>format="json"</code>, and <code>.with_structured_output(Classification)</code> to enforce the Pydantic schema</li>
+        <li>A retry wrapper (≤2 retries) falling back to a <code>PydanticOutputParser</code> with format instructions in the prompt, plus 2–3 few-shot examples</li>
+        <li>If all retries fail to parse → force <code>human_review</code>. Fail-safe, not fail-loud: an uncertain classification becomes an escalation, never a crash.</li>
+      </ul>
+    </div>
     <div class="modules">
-      <div class="mod"><span class="name">classifier.py</span><span class="desc">One Gemini call → structured JSON <code>{type, urgency, confidence, sub_topic, extracted_fields, reasoning}</code>. JSON mode / response schema so output always parses.</span></div>
+      <div class="mod"><span class="name">models.py</span><span class="desc">Pydantic <code>Classification</code> (doubles as the LLM output schema) + dataclasses <code>OverrideDecision</code>, <code>ActionSummary</code>, <code>ProcessResult</code>, and the <code>RequestType</code> / <code>Urgency</code> enums.</span></div>
+      <div class="mod"><span class="name">classifier.py</span><span class="desc"><code>ChatOllama</code> + <code>.with_structured_output(Classification)</code> + retry wrapper. LLM client dependency-injected so tests run without Ollama.</span></div>
       <div class="mod"><span class="name">override.py</span><span class="desc">Pure-Python override logic. No LLM. Fully unit-testable.</span></div>
-      <div class="mod"><span class="name">branches.py</span><span class="desc">One handler per type + a <code>type → handler</code> dispatcher; each returns a structured action summary.</span></div>
-      <div class="mod"><span class="name">responder.py</span><span class="desc">Second Gemini call drafting the branch-appropriate customer response; grounded by the knowledge base for enquiries.</span></div>
+      <div class="mod"><span class="name">branches.py</span><span class="desc">One handler per type, each returning a structured <code>ActionSummary</code>. These are the LangGraph branch-node functions.</span></div>
+      <div class="mod"><span class="name">responder.py</span><span class="desc">Second <code>ChatOllama</code> call drafting the branch-appropriate response; grounded by the knowledge base for enquiries. Client injected for tests.</span></div>
       <div class="mod"><span class="name">knowledge_base.py</span><span class="desc">Small hard-coded dict of KB snippets — kept tiny, no RAG.</span></div>
       <div class="mod"><span class="name">store.py</span><span class="desc">SQLite audit trail: timestamp, input, classification, confidence, reasoning, actions, <code>human_review</code>, status.</span></div>
-      <div class="mod"><span class="name">pipeline.py</span><span class="desc">Single orchestration entry point. Both form and batch call this identical function.</span></div>
+      <div class="mod"><span class="name">graph.py</span><span class="desc">Builds the LangGraph <code>StateGraph</code>; exposes one <code>process_request(text, threshold)</code>. Form and batch invoke the identical compiled graph.</span></div>
       <div class="mod"><span class="name">app.py</span><span class="desc">Streamlit UI.</span></div>
     </div>
 
-    <h3>Data flow</h3>
+    <h3>Data flow — LangGraph state graph</h3>
+    <p class="narrow">Nodes and conditional edges. The <code>route_by_type</code> conditional edge (after the override check clears) is the branching logic being graded.</p>
     <div class="flow">
-<pre>request → <b>classifier</b> → <b>override check</b> ──(review)──→ human-review queue + supervisor alert + log
-                                └──(clear)───→ <b>branch dispatch</b> → <b>responder</b> → log → display</pre>
+<pre>        ┌────────────┐     ┌──────────────┐   review?  ┌───────────────┐
+ text → │  <b>classify</b>  │ ──▶ │ <b>override_chk</b> │ ──── yes ─▶ │ <b>human_review</b>  │ ─┐
+        └────────────┘     └──────────────┘            └───────────────┘  │
+                                  │ no                                     │
+                                  ▼  (conditional edge: <b>route_by_type</b>)     │
+              ┌──────────┬────────┼────────┬──────────┐                    │
+              ▼          ▼        ▼         ▼          ▼                    │
+           <b>fraud</b>     <b>dispute</b>   <b>enquiry</b>   <b>service</b>   (fallback)              │
+              └──────────┴────────┼────────┴──────────┘                    │
+                                  ▼                                        │
+                              <b>respond</b>  ◀───────────────────────────────────┘
+                                  ▼
+                             <b>log</b> → END → display</pre>
     </div>
+    <p class="narrow" style="margin-top:12px;">State carried through the graph: <code>{request_text, classification, override, actions, draft_response}</code>.</p>
   </section>
 
   <section id="ui">
@@ -454,7 +476,7 @@
       </table>
     </div>
     <h3>Tools</h3>
-    <p class="narrow">Python · Gemini API (classification + generation) · Streamlit (UI) · SQLite (audit trail) · <code>pytest</code> (tests). Gemini’s free tier covers the API cost.</p>
+    <p class="narrow">Python · <strong>LangGraph</strong> (branching state graph) · <strong>LangChain</strong> + <code>langchain-ollama</code> (<code>ChatOllama</code>) · <strong>Ollama</strong> running <strong>Qwen2.5 3B Instruct</strong> (Llama 3.2 3B as a documented swap) · Pydantic · Streamlit · SQLite · <code>pytest</code>. Fully local — no API keys, no per-call cost, runs offline. README setup covers <code>ollama pull qwen2.5:3b-instruct</code> so a reviewer can reproduce it.</p>
   </section>
 
   <hr class="rule">
