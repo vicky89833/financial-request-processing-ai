@@ -1,0 +1,6 @@
+langgraph>=0.2
+langchain>=0.3
+langchain-ollama>=0.2
+pydantic>=2.7
+streamlit>=1.36
+pytest>=8.0
