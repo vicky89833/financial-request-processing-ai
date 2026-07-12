@@ -50,3 +50,19 @@ default 0.65), distress/legal language, or critical urgency.
 ## One end-to-end example per branch
 See `sample_requests/`. Run `python -m scripts.run_samples` to process all and
 print the classification + branch outcome for each.
+
+## Screenshots
+
+**Process tab** — a fraud request classified critical, escalated to human
+review, with the full remediation checklist and draft acknowledgement:
+
+![Process tab — fraud branch](docs/screenshots/process-fraud.png)
+
+**Batch tab** — CSV upload for processing multiple requests at once:
+
+![Batch tab](docs/screenshots/batch-tab.png)
+
+**Audit Log tab** — case counts by type/status plus the full SQLite audit
+trail for the processed request:
+
+![Audit Log tab](docs/screenshots/audit-log.png)
