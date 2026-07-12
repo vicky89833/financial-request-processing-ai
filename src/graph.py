@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Callable, Optional, TypedDict
+from typing import Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 

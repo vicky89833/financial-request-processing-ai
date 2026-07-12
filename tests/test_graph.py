@@ -62,6 +62,28 @@ def test_low_confidence_flows_to_triage():
     assert result.actions.routing_target == "Human Triage Queue"
 
 
+def test_dispute_flows_end_to_end_routed():
+    result = process_request(
+        "I was charged twice for the same purchase",
+        classify_fn=make_classify_fn(RequestType.DISPUTE, Urgency.MEDIUM),
+        respond_fn=FAKE_RESPOND,
+    )
+    assert result.actions.branch == "Transaction Dispute / Billing"
+    assert result.actions.status == "routed"
+    assert result.draft_response == "draft response text"
+
+
+def test_service_flows_end_to_end_routed():
+    result = process_request(
+        "please increase my credit card limit",
+        classify_fn=make_classify_fn(RequestType.SERVICE, Urgency.MEDIUM),
+        respond_fn=FAKE_RESPOND,
+    )
+    assert result.actions.branch == "Service Request"
+    assert result.actions.status == "routed"
+    assert result.draft_response == "draft response text"
+
+
 def test_process_request_logs_when_conn_given():
     conn = store.connect(":memory:")
     store.init_schema(conn)
