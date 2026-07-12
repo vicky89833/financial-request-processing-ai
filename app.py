@@ -71,17 +71,22 @@ with tab_batch:
     up = st.file_uploader("Upload CSV with a 'request' column", type=["csv"])
     if up is not None:
         df = pd.read_csv(up)
-        rows = []
-        prog = st.progress(0.0)
-        for i, req in enumerate(df["request"].astype(str)):
-            r = process_request(req, classify_fn, respond_fn,
-                                threshold=threshold_b, conn=conn)
-            rows.append({"request": req[:60], "type": r.classification.request_type.value,
-                         "urgency": r.classification.urgency.value,
-                         "confidence": round(r.classification.confidence, 2),
-                         "status": r.actions.status})
-            prog.progress((i + 1) / len(df))
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+        if "request" not in df.columns:
+            st.error("CSV must have a 'request' column.")
+        elif len(df) == 0:
+            st.error("CSV has no data rows.")
+        else:
+            rows = []
+            prog = st.progress(0.0)
+            for i, req in enumerate(df["request"].astype(str)):
+                r = process_request(req, classify_fn, respond_fn,
+                                    threshold=threshold_b, conn=conn)
+                rows.append({"request": req[:60], "type": r.classification.request_type.value,
+                             "urgency": r.classification.urgency.value,
+                             "confidence": round(r.classification.confidence, 2),
+                             "status": r.actions.status})
+                prog.progress((i + 1) / len(df))
+            st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
 with tab_log:
     counts = store.summary_counts(conn)
